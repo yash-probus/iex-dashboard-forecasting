@@ -874,6 +874,12 @@ export class ForecastService {
               actualVal = rawAct > 300 ? Number((rawAct * 0.4).toFixed(2)) : rawAct;
             }
 
+            // Strictly enforce: No actuals for future slots or future dates
+            const slotEpoch = new Date(r.timestamp).getTime();
+            if (!isNaN(slotEpoch) && slotEpoch > Date.now()) {
+              actualVal = null;
+            }
+
             return {
               date: dateStr,
               hour: String(hourNum).padStart(2, '0'),
