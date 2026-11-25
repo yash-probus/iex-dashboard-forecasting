@@ -48,6 +48,7 @@ interface IntervalRow {
   demand?: number;
   actualDemand?: number | null;
   meterNo?: string | number;
+  meterName?: string;
   generation?: number;
   actualGeneration?: number | null;
   NUCLEAR?: number;
@@ -67,6 +68,16 @@ interface AnalyticsMetrics {
   mape?: string | number;
   mae?: string | number;
   wmape?: string | number;
+}
+
+interface ConsumerMeterInfo {
+  meterId: string;
+  meterNo?: string;
+  meterName: string;
+  consumerName?: string;
+  discom?: string;
+  category?: string;
+  displayName?: string;
 }
 
 export default function DemandForecastPage() {
@@ -99,6 +110,7 @@ export default function DemandForecastPage() {
   const [model, setModel] = useState<'Model 1' | 'Model 2'>('Model 1');
   const [interval, setInterval] = useState<'15min' | 'hourly' | 'daily'>('15min');
   const [meterFilter, setMeterFilter] = useState<string>('all');
+  const [meterList, setMeterList] = useState<ConsumerMeterInfo[]>([]);
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [data, setData] = useState<IntervalRow[]>([]);
   const [analytics, setAnalytics] = useState<AnalyticsMetrics>({});
@@ -142,6 +154,22 @@ export default function DemandForecastPage() {
     fetchDates();
     return () => { isCancelled = true; };
   }, [subType]);
+
+  // Fetch consumer meters metadata
+  useEffect(() => {
+    if (isConsumer) {
+      apiClient
+        .get('/forecast/meters')
+        .then((res) => {
+          if (res.data?.success && Array.isArray(res.data.data)) {
+            setMeterList(res.data.data);
+          }
+        })
+        .catch((err) => {
+          console.warn('Failed to fetch consumer meters:', err);
+        });
+    }
+  }, [isConsumer]);
 
   // 2. Fetch Forecast Data whenever date, model, or interval changes
   const fetchData = async () => {
@@ -196,11 +224,40 @@ export default function DemandForecastPage() {
     }
   };
 
+  // Map meter IDs to human-readable consumer names
+  const meterNameMap = useMemo(() => {
+    const map: Record<string, string> = {
+      'X2521837': 'Poorvanchal Food Products',
+      'X2690027': 'Consumer 27',
+      'X2690028': 'Consumer 28',
+      'X2140266': 'Consumer 266',
+      'X2691758': 'Consumer 758',
+      'Q1896615': 'Consumer 15',
+    };
+    meterList.forEach((m) => {
+      if (m.meterId && m.meterName) {
+        map[m.meterId] = m.meterName;
+      }
+      if (m.meterNo && m.meterName) {
+        map[m.meterNo] = m.meterName;
+      }
+    });
+    data.forEach((r) => {
+      if (r.meterNo && r.meterName) {
+        map[String(r.meterNo)] = r.meterName;
+      }
+    });
+    return map;
+  }, [meterList, data]);
+
   // Detect meters if multiple meter streams are present (e.g. 5 meters in consumer dataset)
   const availableMeters = useMemo(() => {
-    if (!isConsumer || data.length === 0) return [];
-    // If the data has explicit meterNo
+    if (!isConsumer) return [];
     const meters = new Set<string>();
+    meterList.forEach((m) => {
+      if (m.meterId) meters.add(m.meterId);
+      else if (m.meterNo) meters.add(m.meterNo);
+    });
     data.forEach((r, idx) => {
       if (r.meterNo) {
         meters.add(String(r.meterNo));
@@ -210,25 +267,32 @@ export default function DemandForecastPage() {
         meters.add(`Meter ${meterIndex}`);
       }
     });
+    if (meters.size === 0) {
+      ['X2521837', 'X2690027', 'X2690028', 'X2140266', 'X2691758', 'Q1896615'].forEach((m) => meters.add(m));
+    }
     return Array.from(meters);
-  }, [data, isConsumer]);
+  }, [meterList, data, isConsumer]);
 
   // Filtered rows based on Meter selection
   const processedData = useMemo(() => {
-    if (!isConsumer || meterFilter === 'all' || availableMeters.length === 0) {
-      return data;
+    let rows = data;
+    if (isConsumer && meterFilter !== 'all' && availableMeters.length > 0) {
+      const matched = data.filter((r) => String(r.meterNo) === meterFilter);
+      if (matched.length > 0) {
+        rows = matched;
+      } else {
+        const targetIdx = parseInt(meterFilter.replace(/\D/g, ''), 10);
+        if (!isNaN(targetIdx) && data.length > 96 && targetIdx <= Math.ceil(data.length / 96)) {
+          const start = (targetIdx - 1) * 96;
+          rows = data.slice(start, start + 96);
+        }
+      }
     }
-    const matched = data.filter((r) => String(r.meterNo) === meterFilter);
-    if (matched.length > 0) {
-      return matched;
-    }
-    const targetIdx = parseInt(meterFilter.replace(/\D/g, ''), 10);
-    if (!isNaN(targetIdx) && data.length > 96 && targetIdx <= Math.ceil(data.length / 96)) {
-      const start = (targetIdx - 1) * 96;
-      return data.slice(start, start + 96);
-    }
-    return data;
-  }, [data, meterFilter, isConsumer, availableMeters]);
+    return rows.map((r) => ({
+      ...r,
+      meterName: r.meterName || (r.meterNo ? meterNameMap[String(r.meterNo)] : undefined),
+    }));
+  }, [data, meterFilter, isConsumer, availableMeters, meterNameMap]);
 
   // Computed summary KPIs
   const computedMetrics = useMemo(() => {
@@ -333,6 +397,12 @@ export default function DemandForecastPage() {
     const filename = `${subType}_Demand_Forecast_${date}`;
     const columns = [
       { field: 'date', headerName: 'Date' },
+      ...(isConsumer
+        ? [
+            { field: 'meterName', headerName: 'Consumer Name' },
+            { field: 'meterNo', headerName: 'Meter No' },
+          ]
+        : []),
       { field: 'hour', headerName: 'Hour' },
       { field: 'timeBlock', headerName: 'Time Block' },
       { field: 'demand', headerName: `Forecasted ${isConsumer ? 'Apparent Energy (kVA)' : 'Demand (MW)'}` },
@@ -451,11 +521,13 @@ export default function DemandForecastPage() {
               <select
                 value={meterFilter}
                 onChange={(e) => setMeterFilter(e.target.value)}
-                className="bg-transparent text-xs font-semibold text-foreground focus:outline-none cursor-pointer"
+                className="bg-transparent text-xs font-semibold text-foreground focus:outline-none cursor-pointer max-w-[280px]"
               >
                 <option value="all">All Meters Combined</option>
                 {availableMeters.map((m) => (
-                  <option key={m} value={m}>{m}</option>
+                  <option key={m} value={m}>
+                    {meterNameMap[m] ? `${meterNameMap[m]} (${m})` : m}
+                  </option>
                 ))}
               </select>
             </div>
@@ -804,7 +876,7 @@ export default function DemandForecastPage() {
             <thead className="border-b border-border/60 bg-muted/40 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
               <tr>
                 <th className="px-4 py-3">Date</th>
-                {isConsumer && <th className="px-4 py-3 font-mono">Meter No</th>}
+                {isConsumer && <th className="px-4 py-3">Consumer / Meter</th>}
                 <th className="px-4 py-3">Hour</th>
                 <th className="px-4 py-3">Time Block</th>
                 <th className="px-4 py-3 text-right">Forecasted {isConsumer ? 'Apparent Energy' : 'Demand'}</th>
@@ -836,8 +908,15 @@ export default function DemandForecastPage() {
                     <tr key={idx} className="transition hover:bg-muted/30">
                       <td className="px-4 py-2.5 font-medium text-foreground">{row.date}</td>
                       {isConsumer && (
-                        <td className="px-4 py-2.5 font-mono text-xs font-semibold text-foreground/80">
-                          {row.meterNo || '—'}
+                        <td className="px-4 py-2.5 text-xs">
+                          <div className="font-semibold text-foreground">
+                            {row.meterName || meterNameMap[String(row.meterNo)] || row.meterNo || '—'}
+                          </div>
+                          {row.meterNo && (
+                            <div className="font-mono text-[10px] text-muted-foreground">
+                              {row.meterNo}
+                            </div>
+                          )}
                         </td>
                       )}
                       <td className="px-4 py-2.5 font-mono text-muted-foreground">{row.hour}</td>

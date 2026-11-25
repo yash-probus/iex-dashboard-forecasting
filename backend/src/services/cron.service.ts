@@ -483,6 +483,14 @@ export class CronService {
       const tomorrowStr = formatter.format(tomorrow);
 
       const meters = ['X2690027', 'X2140266', 'X2690028', 'X2691758', 'Q1896615', 'X2521837'];
+      const meterNames: Record<string, string> = {
+        'X2521837': 'Poorvanchal Food Products',
+        'X2690027': 'Consumer 27',
+        'X2690028': 'Consumer 28',
+        'X2140266': 'Consumer 266',
+        'X2691758': 'Consumer 758',
+        'Q1896615': 'Consumer 15'
+      };
 
       // Fetch base profiles
       const profileRes: any[] = await prisma.$queryRawUnsafe(`
@@ -547,14 +555,17 @@ export class CronService {
               }
             }
 
+            const meterName = meterNames[meter] || `Consumer ${meter}`;
+
             await prisma.$queryRawUnsafe(`
               INSERT INTO "forecasting"."consumer_demand_forecasting"
-                ("timestamp", "slot_number", "actual_energy", "forecasted_energy", "confidence", "meter_id")
-              VALUES ($1::timestamp, $2, $3, $4, $5, $6)
+                ("timestamp", "slot_number", "actual_energy", "forecasted_energy", "confidence", "meter_id", "meter_name")
+              VALUES ($1::timestamp, $2, $3, $4, $5, $6, $7)
               ON CONFLICT (meter_id, "timestamp") DO UPDATE SET
                 forecasted_energy = EXCLUDED.forecasted_energy,
-                actual_energy = COALESCE(EXCLUDED.actual_energy, "forecasting"."consumer_demand_forecasting".actual_energy);
-            `, timestampStr, slot, actual, forecast, confidence, meter);
+                actual_energy = COALESCE(EXCLUDED.actual_energy, "forecasting"."consumer_demand_forecasting".actual_energy),
+                meter_name = COALESCE(EXCLUDED.meter_name, "forecasting"."consumer_demand_forecasting".meter_name);
+            `, timestampStr, slot, actual, forecast, confidence, meter, meterName);
           }
         }
       }

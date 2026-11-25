@@ -28,6 +28,14 @@ async function seedConsumerDemand() {
   });
 
   const meters = ['X2690027', 'X2140266', 'X2690028', 'X2691758', 'Q1896615', 'X2521837'];
+  const meterNames = {
+    'X2521837': 'Poorvanchal Food Products',
+    'X2690027': 'Consumer 27',
+    'X2690028': 'Consumer 28',
+    'X2140266': 'Consumer 266',
+    'X2691758': 'Consumer 758',
+    'Q1896615': 'Consumer 15'
+  };
   
   // Date range: 2026-10-23 to 2026-11-21 (tomorrow day-ahead)
   const startDate = new Date('2026-10-23T00:00:00Z');
@@ -82,7 +90,8 @@ async function seedConsumerDemand() {
           actual_energy: actual,
           forecasted_energy: forecast,
           confidence: confidence,
-          meter_id: meter
+          meter_id: meter,
+          meter_name: meterNames[meter] || `Consumer ${meter}`
         });
 
         if (batchValues.length >= BATCH_SIZE) {
@@ -110,19 +119,20 @@ async function insertBatch(client, rows) {
   let paramIdx = 1;
 
   for (const r of rows) {
-    valuePlaceholders.push(`($${paramIdx}, $${paramIdx+1}, $${paramIdx+2}, $${paramIdx+3}, $${paramIdx+4}, $${paramIdx+5})`);
-    params.push(r.timestamp, r.slot_number, r.actual_energy, r.forecasted_energy, r.confidence, r.meter_id);
-    paramIdx += 6;
+    valuePlaceholders.push(`($${paramIdx}, $${paramIdx+1}, $${paramIdx+2}, $${paramIdx+3}, $${paramIdx+4}, $${paramIdx+5}, $${paramIdx+6})`);
+    params.push(r.timestamp, r.slot_number, r.actual_energy, r.forecasted_energy, r.confidence, r.meter_id, r.meter_name);
+    paramIdx += 7;
   }
 
   const query = `
     INSERT INTO "forecasting"."consumer_demand_forecasting" 
-      ("timestamp", "slot_number", "actual_energy", "forecasted_energy", "confidence", "meter_id")
+      ("timestamp", "slot_number", "actual_energy", "forecasted_energy", "confidence", "meter_id", "meter_name")
     VALUES ${valuePlaceholders.join(', ')}
     ON CONFLICT (meter_id, "timestamp") DO UPDATE SET
       forecasted_energy = EXCLUDED.forecasted_energy,
       actual_energy = COALESCE(EXCLUDED.actual_energy, "forecasting"."consumer_demand_forecasting".actual_energy),
-      confidence = EXCLUDED.confidence;
+      confidence = EXCLUDED.confidence,
+      meter_name = COALESCE(EXCLUDED.meter_name, "forecasting"."consumer_demand_forecasting".meter_name);
   `;
 
   await client.query(query, params);
@@ -132,3 +142,4 @@ seedConsumerDemand().catch(err => {
   console.error('[Seed] Error seeding data:', err);
   process.exit(1);
 });
+

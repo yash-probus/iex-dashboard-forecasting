@@ -850,11 +850,26 @@ model ForecastConsumerDemand {
   forecastedEnergy Decimal? @map("forecasted_energy") @db.Decimal(18, 4)
   confidence       Decimal? @db.Decimal(18, 4)
   meter_id         String   @default("X2521837") @db.VarChar(50)
+  meter_name       String?  @db.VarChar(150)
 
   @@unique([meter_id, timestamp], map: "uq_consumer_demand_meter_timestamp")
   @@index([meter_id, timestamp], map: "idx_cdf_meter_timestamp")
   @@map("consumer_demand_forecasting")
   @@ignore
+  @@schema("forecasting")
+}
+
+model ConsumerMeter {
+  meterId           String   @id @map("meter_id") @db.VarChar(50)
+  meterName         String   @map("meter_name") @db.VarChar(150)
+  consumerName      String?  @map("consumer_name") @db.VarChar(150)
+  discom            String?  @db.VarChar(100)
+  category          String?  @db.VarChar(100)
+  contractDemandKva Decimal? @map("contract_demand_kva") @db.Decimal(10, 2)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("consumer_meters")
   @@schema("forecasting")
 }
 

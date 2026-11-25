@@ -30,6 +30,7 @@ export interface DemandForecastIntervalData {
   actualDemand?: number | null;
   frequency?: number; // in Hz
   meterNo?: string;
+  meterName?: string;
 }
 
 export class ForecastService {
@@ -835,7 +836,7 @@ export class ForecastService {
 
           const [records, actualMap] = await Promise.all([
             prisma.$queryRawUnsafe(
-              `SELECT timestamp, (timestamp::date)::text as date_str, slot_number, forecasted_energy, actual_energy, meter_id
+              `SELECT timestamp, (timestamp::date)::text as date_str, slot_number, forecasted_energy, actual_energy, meter_id, meter_name
                FROM "forecasting"."consumer_demand_forecasting"
                WHERE (timestamp::date)::text = ANY($1::text[])
                ${meterCondition}
@@ -882,7 +883,8 @@ export class ForecastService {
                 ? Number(r.forecasted_energy) 
                 : (r.forecast_demand !== null && r.forecast_demand !== undefined ? Number(r.forecast_demand) : 0),
               actualDemand: actualVal,
-              meterNo: r.meter_id ? String(r.meter_id) : (meterNo || 'X2521837')
+              meterNo: r.meter_id ? String(r.meter_id) : (meterNo || 'X2521837'),
+              meterName: r.meter_name ? String(r.meter_name) : undefined
             };
           });
         } catch {
@@ -942,7 +944,8 @@ export class ForecastService {
               intervalNumber: slotNum,
               demand: dem,
               actualDemand: null,
-              meterNo: r.meter_id ? String(r.meter_id) : (meterNo || 'X2521837')
+              meterNo: r.meter_id ? String(r.meter_id) : (meterNo || 'X2521837'),
+              meterName: r.meter_name ? String(r.meter_name) : undefined
             };
           });
         }
@@ -1034,7 +1037,8 @@ export class ForecastService {
           intervalNumber: h + 1,
           demand: parseFloat(avgDemand.toFixed(2)),
           actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
-          meterNo: hourRecords[0].meterNo
+          meterNo: hourRecords[0].meterNo,
+          meterName: hourRecords[0].meterName
         });
       }
       return hourlyData;
@@ -1064,7 +1068,8 @@ export class ForecastService {
           intervalNumber: 1,
           demand: parseFloat(avgDemand.toFixed(2)),
           actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
-          meterNo: dateRecords[0]?.meterNo
+          meterNo: dateRecords[0]?.meterNo,
+          meterName: dateRecords[0]?.meterName
         };
       });
     }
@@ -1713,6 +1718,49 @@ export class ForecastService {
   }
 
   public static async getMeters() {
-    return await StarrocksService.getAvailableMeters();
+    try {
+      const meters: any[] = await prisma.$queryRawUnsafe(`
+        SELECT 
+          meter_id as "meterId",
+          meter_id as "meterNo",
+          meter_name as "meterName",
+          consumer_name as "consumerName",
+          discom,
+          category,
+          contract_demand_kva as "contractDemandKva",
+          CONCAT(meter_name, ' (', meter_id, ')') as "displayName"
+        FROM "forecasting"."consumer_meters"
+        ORDER BY meter_id ASC
+      `);
+      if (meters && meters.length > 0) {
+        return meters;
+      }
+    } catch (e: any) {
+      console.warn('[ForecastService] Error fetching consumer_meters:', e?.message);
+    }
+
+    try {
+      const distinctMeters: any[] = await prisma.$queryRawUnsafe(`
+        SELECT DISTINCT 
+          meter_id as "meterId",
+          meter_id as "meterNo",
+          COALESCE(meter_name, meter_id) as "meterName",
+          CONCAT(COALESCE(meter_name, meter_id), ' (', meter_id, ')') as "displayName"
+        FROM "forecasting"."consumer_demand_forecasting"
+        WHERE meter_id IS NOT NULL
+        ORDER BY meter_id ASC
+      `);
+      if (distinctMeters && distinctMeters.length > 0) {
+        return distinctMeters;
+      }
+    } catch {}
+
+    const starrocksMeters = await StarrocksService.getAvailableMeters();
+    return starrocksMeters.map((m: string) => ({
+      meterId: m,
+      meterNo: m,
+      meterName: m,
+      displayName: m
+    }));
   }
 }
