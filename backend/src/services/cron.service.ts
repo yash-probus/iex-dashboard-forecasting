@@ -16,6 +16,55 @@ import config from '../config';
 const prisma = new PrismaClient();
 
 export class CronService {
+  private static syncingMarkets = new Set<string>();
+
+  /**
+   * Execute up_market_sync.py for a specific market with overlap guard, timeout, and ApiLog tracking.
+   */
+  public static runUpMarketSync(market: 'DAM' | 'GDAM' | 'RTM'): Promise<void> {
+    if (CronService.syncingMarkets.has(market)) {
+      console.log(`[Cron] Skipping ${market} sync: previous run still in progress.`);
+      return Promise.resolve();
+    }
+
+    CronService.syncingMarkets.add(market);
+    const scriptPath = path.resolve(__dirname, '../../scripts/up_market_sync.py');
+    const pythonBin = [
+      path.resolve(__dirname, '../../../venv/bin/python3'),
+      path.resolve(__dirname, '../../venv/bin/python3'),
+    ].find(p => require('fs').existsSync(p)) || 'python3';
+
+    const apiName = `IEX ${market} Sync`;
+    const endpoint = 'https://www.iexindia.com/IEXPublish/AppServices.svc/IEXGetTradeData/';
+
+    return new Promise((resolve) => {
+      exec(
+        `${pythonBin} ${scriptPath} --market ${market}`,
+        { cwd: path.resolve(__dirname, '../..'), timeout: 5 * 60 * 1000, maxBuffer: 5 * 1024 * 1024 },
+        async (error, stdout, stderr) => {
+          CronService.syncingMarkets.delete(market);
+          if (error) {
+            const msg = error.message || String(error);
+            console.error(`[Cron] UP Market Scraper ${market} Error: ${msg}`);
+            if (stderr) console.error(`[Cron] UP Market Scraper ${market} Stderr: ${stderr}`);
+            await ApiLogService.createLog(apiName, endpoint, 'ERROR', msg).catch(() => {});
+            return resolve();
+          }
+          if (stderr) {
+            console.log(`[Cron] UP Market Scraper ${market} Output:\n${stderr}`);
+          }
+          if (stdout) {
+            console.log(`[Cron] UP Market Scraper ${market} Stdout:\n${stdout}`);
+          }
+          const summaryMatch = (stderr || stdout || '').match(/Total (?:DAM|GDAM|RTM) rows:\s*\d+/);
+          const detailMsg = summaryMatch ? summaryMatch[0] : `Synced ${market} market data via IEX API`;
+          await ApiLogService.createLog(apiName, endpoint, 'SUCCESS', detailMsg).catch(() => {});
+          resolve();
+        }
+      );
+    });
+  }
+
   public static init() {
     if (!config.runScraper) {
       console.log('[CronService] RUN_SCRAPER is false. Skipping cron jobs initialization.');
@@ -61,59 +110,8 @@ export class CronService {
       }
     });
 
-    // Run every 30 minutes for RTM Scraper
-    cron.schedule('*/30 * * * *', async () => {
-      console.log('[Cron] Running half-hourly RTM scraper');
-      try {
-        const { ScraperService } = await import('../modules/scraper/scraper.service');
-        const { PersistenceService } = await import('../modules/persistence/persistence.service');
-        
-        const formatter = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'Asia/Kolkata',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit'
-        });
-        const dateStr = formatter.format(new Date());
-        const [year, month, day] = dateStr.split('-').map(Number);
-        const deliveryDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
-
-        // Scrape and persist RTM
-        try {
-          const rtmRecords = await ScraperService.scrapeRtm();
-          if (rtmRecords.length > 0) {
-            let actualDeliveryDate = deliveryDate;
-            let actualFileName = `scraped_rtm_${dateStr}.csv`;
-            
-            if (rtmRecords[0].date) {
-                const [d, m, y] = rtmRecords[0].date.split('-').map(Number);
-                actualDeliveryDate = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0));
-                actualFileName = `scraped_rtm_${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}.csv`;
-            }
-
-            const existing = await prisma.dataset.findFirst({
-              where: { market: 'RTM', deliveryDate: actualDeliveryDate, status: 'ACTIVE' }
-            });
-            await PersistenceService.persistDataset({
-              market: 'RTM',
-              deliveryDate: actualDeliveryDate,
-              fileName: actualFileName,
-              records: rtmRecords,
-              action: existing ? 'replace' : undefined
-            });
-            console.log(`[Cron] Successfully scraped and saved ${rtmRecords.length} RTM records`);
-            await ApiLogService.createLog('IEX RTM Scraper', 'https://www.iexindia.com/market-data/real-time-market/market-snapshot', 'SUCCESS', `Successfully scraped and saved ${rtmRecords.length} RTM records`);
-          } else {
-            await ApiLogService.createLog('IEX RTM Scraper', 'https://www.iexindia.com/market-data/real-time-market/market-snapshot', 'SUCCESS', 'Scraper returned 0 records');
-          }
-        } catch (e: any) {
-          console.error('[Cron] RTM scrape failed:', e);
-          await ApiLogService.createLog('IEX RTM Scraper', 'https://www.iexindia.com/market-data/real-time-market/market-snapshot', 'ERROR', e.message || String(e));
-        }
-      } catch (error) {
-        console.error('[Cron] Error in hourly RTM scraper schedule:', error);
-      }
-    });
+    // Note: RTM All-India & UP Market data is synced via official IEX API (up_market_sync.py)
+    // in the External Scripts section below to avoid heavy Chromium EAGAIN fork crashes.
 
     // Run every day at midnight for Weather Historical and Forecast Summaries
     cron.schedule('0 0 * * *', async () => {
@@ -162,103 +160,8 @@ export class CronService {
       timezone: 'Asia/Kolkata'
     });
 
-    // Run every day at 7:00 AM for Market Data (DAM, GDAM, RTM) Scrapers
-    cron.schedule('0 7 * * *', async () => {
-      console.log('[Cron] Running daily Market Data scrapers at 7 AM');
-      try {
-        const { ScraperService } = await import('../modules/scraper/scraper.service');
-        const { PersistenceService } = await import('../modules/persistence/persistence.service');
-        
-        const formatter = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'Asia/Kolkata',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit'
-        });
-        const dateStr = formatter.format(new Date());
-        const [year, month, day] = dateStr.split('-').map(Number);
-        const deliveryDate = new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
-
-        const tomorrow = new Date();
-        tomorrow.setDate(tomorrow.getDate() + 1);
-        const tomorrowDateStr = formatter.format(tomorrow);
-        const [tYear, tMonth, tDay] = tomorrowDateStr.split('-').map(Number);
-        const damGdamDeliveryDate = new Date(Date.UTC(tYear, tMonth - 1, tDay, 0, 0, 0, 0));
-
-        // Scrape and persist DAM
-        try {
-          const damRecords = await ScraperService.scrapeDam();
-          if (damRecords.length > 0) {
-            let actualDeliveryDate = damGdamDeliveryDate;
-            let actualFileName = `scraped_dam_${tomorrowDateStr}.csv`;
-            
-            if (damRecords[0].date) {
-                const [d, m, y] = damRecords[0].date.split('-').map(Number);
-                actualDeliveryDate = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0));
-                actualFileName = `scraped_dam_${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}.csv`;
-            }
-
-            const existing = await prisma.dataset.findFirst({
-              where: { market: 'DAM', deliveryDate: actualDeliveryDate, status: 'ACTIVE' }
-            });
-            await PersistenceService.persistDataset({
-              market: 'DAM',
-              deliveryDate: actualDeliveryDate,
-              fileName: actualFileName,
-              records: damRecords,
-              action: existing ? 'replace' : undefined
-            });
-            console.log(`[Cron] Successfully scraped and saved ${damRecords.length} DAM records`);
-            await ApiLogService.createLog('IEX DAM Scraper', 'https://www.iexindia.com/market-data/day-ahead-market/market-snapshot', 'SUCCESS', `Successfully scraped and saved ${damRecords.length} DAM records`);
-          } else {
-            await ApiLogService.createLog('IEX DAM Scraper', 'https://www.iexindia.com/market-data/day-ahead-market/market-snapshot', 'SUCCESS', 'Scraper returned 0 records');
-          }
-        } catch (e: any) {
-          console.error('[Cron] DAM scrape failed:', e);
-          await ApiLogService.createLog('IEX DAM Scraper', 'https://www.iexindia.com/market-data/day-ahead-market/market-snapshot', 'ERROR', e.message || String(e));
-        }
-
-        // Scrape and persist GDAM
-        try {
-          const gdamRecords = await ScraperService.scrapeGdam();
-          if (gdamRecords.length > 0) {
-            let actualDeliveryDate = damGdamDeliveryDate;
-            let actualFileName = `scraped_gdam_${tomorrowDateStr}.csv`;
-            
-            if (gdamRecords[0].date) {
-                const [d, m, y] = gdamRecords[0].date.split('-').map(Number);
-                actualDeliveryDate = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0));
-                actualFileName = `scraped_gdam_${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}.csv`;
-            }
-
-            const existing = await prisma.dataset.findFirst({
-              where: { market: 'GDAM', deliveryDate: actualDeliveryDate, status: 'ACTIVE' }
-            });
-            await PersistenceService.persistDataset({
-              market: 'GDAM',
-              deliveryDate: actualDeliveryDate,
-              fileName: actualFileName,
-              records: gdamRecords,
-              action: existing ? 'replace' : undefined
-            });
-            console.log(`[Cron] Successfully scraped and saved ${gdamRecords.length} GDAM records`);
-            await ApiLogService.createLog('IEX GDAM Scraper', 'https://www.iexindia.com/market-data/green-day-ahead-market/market-snapshot', 'SUCCESS', `Successfully scraped and saved ${gdamRecords.length} GDAM records`);
-          } else {
-            await ApiLogService.createLog('IEX GDAM Scraper', 'https://www.iexindia.com/market-data/green-day-ahead-market/market-snapshot', 'SUCCESS', 'Scraper returned 0 records');
-          }
-        } catch (e: any) {
-          console.error('[Cron] GDAM scrape failed:', e);
-          await ApiLogService.createLog('IEX GDAM Scraper', 'https://www.iexindia.com/market-data/green-day-ahead-market/market-snapshot', 'ERROR', e.message || String(e));
-        }
-
-        // RTM scraper has been moved to an hourly cron job
-
-      } catch (error) {
-        console.error('[Cron] Error in Market Data scraper schedule:', error);
-      }
-    }, {
-      timezone: 'Asia/Kolkata'
-    });
+    // Note: DAM & GDAM All-India & UP Market data are synced via official IEX API (up_market_sync.py)
+    // in the External Scripts section below with multi-window retries (no Chromium spawn overhead).
 
     // Run every 4 minutes for NPP Data (polls today & yesterday to ensure no missing slots)
     cron.schedule('*/4 * * * *', async () => {
@@ -352,74 +255,29 @@ export class CronService {
     });
 
     // ----------------------------------------------------------------------
-    // External Scripts Cron Jobs
+    // External Scripts Cron Jobs (Official IEX JSON API via up_market_sync.py)
     // ----------------------------------------------------------------------
     
-    // 1. UP Market Python Scraper (RTM) - Runs every 30 minutes
+    // 1. UP Market & All-India Sync (RTM) - Runs every 30 minutes
     cron.schedule('*/30 * * * *', () => {
-      console.log('[Cron] Running half-hourly UP Market Python scraper for RTM');
-      const scriptPath = path.resolve(__dirname, '../../scripts/up_market_sync.py');
-      const pythonBin = [
-        path.resolve(__dirname, '../../../venv/bin/python3'),
-        path.resolve(__dirname, '../../venv/bin/python3'),
-      ].find(p => require('fs').existsSync(p)) || 'python3';
-      
-      exec(`${pythonBin} ${scriptPath} --market RTM`, { cwd: path.resolve(__dirname, '../..') }, (error, stdout, stderr) => {
-        if (error) {
-          console.error(`[Cron] UP Market Scraper Error: ${error.message}`);
-          return;
-        }
-        if (stderr) {
-          console.error(`[Cron] UP Market Scraper Stderr: ${stderr}`);
-        }
-        console.log(`[Cron] UP Market Scraper Output:\n${stdout}`);
-      });
+      console.log('[Cron] Running half-hourly IEX API sync for RTM');
+      CronService.runUpMarketSync('RTM');
     }, {
       timezone: 'Asia/Kolkata'
     });
 
-    // 2. UP Market Python Scraper (DAM) - Runs once a day at 7:00 AM
-    cron.schedule('0 7 * * *', () => {
-      console.log('[Cron] Running daily UP Market Python scraper for DAM');
-      const scriptPath = path.resolve(__dirname, '../../scripts/up_market_sync.py');
-      const pythonBin = [
-        path.resolve(__dirname, '../../../venv/bin/python3'),
-        path.resolve(__dirname, '../../venv/bin/python3'),
-      ].find(p => require('fs').existsSync(p)) || 'python3';
-      
-      exec(`${pythonBin} ${scriptPath} --market DAM`, { cwd: path.resolve(__dirname, '../..') }, (error, stdout, stderr) => {
-        if (error) {
-          console.error(`[Cron] UP Market Scraper DAM Error: ${error.message}`);
-          return;
-        }
-        if (stderr) {
-          console.error(`[Cron] UP Market Scraper DAM Stderr: ${stderr}`);
-        }
-        console.log(`[Cron] UP Market Scraper DAM Output:\n${stdout}`);
-      });
+    // 2. UP Market & All-India Sync (DAM) - Runs at 7 AM, 8 AM, 10 AM, 2 PM, 6 PM IST
+    cron.schedule('0 7,8,10,14,18 * * *', () => {
+      console.log('[Cron] Running scheduled IEX API sync for DAM');
+      CronService.runUpMarketSync('DAM');
     }, {
       timezone: 'Asia/Kolkata'
     });
 
-    // 2b. UP Market Python Scraper (GDAM) - Runs once a day at 7:15 AM
-    cron.schedule('15 7 * * *', () => {
-      console.log('[Cron] Running daily UP Market Python scraper for GDAM');
-      const scriptPath = path.resolve(__dirname, '../../scripts/up_market_sync.py');
-      const pythonBin = [
-        path.resolve(__dirname, '../../../venv/bin/python3'),
-        path.resolve(__dirname, '../../venv/bin/python3'),
-      ].find(p => require('fs').existsSync(p)) || 'python3';
-      
-      exec(`${pythonBin} ${scriptPath} --market GDAM`, { cwd: path.resolve(__dirname, '../..') }, (error, stdout, stderr) => {
-        if (error) {
-          console.error(`[Cron] UP Market Scraper GDAM Error: ${error.message}`);
-          return;
-        }
-        if (stderr) {
-          console.error(`[Cron] UP Market Scraper GDAM Stderr: ${stderr}`);
-        }
-        console.log(`[Cron] UP Market Scraper GDAM Output:\n${stdout}`);
-      });
+    // 2b. UP Market & All-India Sync (GDAM) - Runs at 7:15 AM, 8:15 AM, 10:15 AM, 2:15 PM, 6:15 PM IST
+    cron.schedule('15 7,8,10,14,18 * * *', () => {
+      console.log('[Cron] Running scheduled IEX API sync for GDAM');
+      CronService.runUpMarketSync('GDAM');
     }, {
       timezone: 'Asia/Kolkata'
     });
@@ -455,11 +313,17 @@ export class CronService {
       timezone: 'Asia/Kolkata'
     });
 
-    // Run initial sync on startup asynchronously
+    // Run initial catch-up syncs on startup asynchronously
     setTimeout(() => {
       CronService.syncConsumerDemand().catch(err => {
         console.error('[CronService] Initial syncConsumerDemand error:', err.message);
       });
+      CronService.runUpMarketSync('GDAM')
+        .then(() => CronService.runUpMarketSync('DAM'))
+        .then(() => CronService.runUpMarketSync('RTM'))
+        .catch(err => {
+          console.error('[CronService] Initial market sync error:', err?.message || err);
+        });
     }, 5000);
 
     console.log('[CronService] Cron jobs initialized successfully.');

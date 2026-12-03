@@ -35,6 +35,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: iex-backend
+    init: true
     restart: unless-stopped
     ports:
       - "${BACKEND_PORT:-5001}:5001"
