@@ -823,141 +823,73 @@ export class ForecastService {
           }
         }
       } else {
-        // Consumer demand
+        // Consumer demand: strictly read forecasts from PostgreSQL and actuals strictly from StarrocksService (no fallbacks)
         let formatted: DemandForecastIntervalData[] = [];
 
-        try {
-          const queryParams: any[] = [dates];
-          let meterCondition = '';
-          if (meterNo) {
-            meterCondition = 'AND meter_id = $2';
-            queryParams.push(meterNo);
-          }
-
-          const [records, actualMap] = await Promise.all([
-            prisma.$queryRawUnsafe(
-              `SELECT timestamp, (timestamp::date)::text as date_str, slot_number, forecasted_energy, actual_energy, meter_id, meter_name
-               FROM "forecasting"."consumer_demand_forecasting"
-               WHERE (timestamp::date)::text = ANY($1::text[])
-               ${meterCondition}
-               ORDER BY timestamp ASC, slot_number ASC`,
-              ...queryParams
-            ) as Promise<any[]>,
-            StarrocksService.getConsumerActualDemandMap(dates, meterNo)
-          ]);
-
-          formatted = records.map((r: any) => {
-            const dateStr = r.date_str || (
-              typeof r.timestamp === 'string'
-                ? r.timestamp.split('T')[0]
-                : new Date(r.timestamp).toISOString().split('T')[0]
-            );
-
-            const slotNum = Number(r.slot_number || 1);
-            const startMins = (slotNum - 1) * 15;
-            const endMins = slotNum * 15;
-
-            const startH = String(Math.floor(startMins / 60) % 24).padStart(2, '0');
-            const startM = String(startMins % 60).padStart(2, '0');
-            const endH = String(Math.floor(endMins / 60) % 24).padStart(2, '0');
-            const endM = String(endMins % 60).padStart(2, '0');
-
-            const timeBlock = `${startH}:${startM} - ${endH}:${endM}`;
-            const hourNum = Math.floor((slotNum - 1) / 4) + 1;
-
-            const starrocksVal = actualMap.get(`${dateStr}_${startH}:${startM}`) ?? actualMap.get(`${dateStr}_${slotNum}`);
-            let actualVal: number | null = null;
-            if (starrocksVal !== undefined && starrocksVal !== null) {
-              actualVal = starrocksVal;
-            } else if (r.actual_energy !== null && r.actual_energy !== undefined) {
-              const rawAct = Number(r.actual_energy);
-              actualVal = rawAct > 300 ? Number((rawAct * 0.4).toFixed(2)) : rawAct;
-            }
-
-            // Strictly enforce: No actuals for future slots or future dates
-            const slotEpoch = new Date(r.timestamp).getTime();
-            if (!isNaN(slotEpoch) && slotEpoch > Date.now()) {
-              actualVal = null;
-            }
-
-            return {
-              date: dateStr,
-              hour: String(hourNum).padStart(2, '0'),
-              timeBlock,
-              intervalNumber: slotNum,
-              demand: r.forecasted_energy !== null && r.forecasted_energy !== undefined 
-                ? Number(r.forecasted_energy) 
-                : (r.forecast_demand !== null && r.forecast_demand !== undefined ? Number(r.forecast_demand) : 0),
-              actualDemand: actualVal,
-              meterNo: r.meter_id ? String(r.meter_id) : (meterNo || 'X2521837'),
-              meterName: r.meter_name ? String(r.meter_name) : undefined
-            };
-          });
-        } catch {
-          // Legacy schema fallback (timestamp + forecast_demand)
-          const queryParams: any[] = [dates];
-          let meterCondition = '';
-          if (meterNo) {
-            meterCondition = 'AND meter_id = $2';
-            queryParams.push(meterNo);
-          }
-
-          let records: any[] = [];
-          try {
-            records = await prisma.$queryRawUnsafe(
-              `SELECT timestamp, (timestamp::date)::text as date_str, forecast_demand, meter_id
-               FROM "forecasting"."consumer_demand_forecasting"
-               WHERE (timestamp::date)::text = ANY($1::text[])
-               ${meterCondition}
-               ORDER BY timestamp ASC`,
-              ...queryParams
-            );
-          } catch {
-            records = await prisma.$queryRawUnsafe(
-              `SELECT timestamp, (timestamp::date)::text as date_str, forecast_demand
-               FROM "forecasting"."consumer_demand_forecasting"
-               WHERE (timestamp::date)::text = ANY($1::text[])
-               ORDER BY timestamp ASC`,
-              dates
-            );
-          }
-
-          formatted = records.map((r: any, idx: number) => {
-            const dateStr = r.date_str || (
-              typeof r.timestamp === 'string'
-                ? r.timestamp.split('T')[0]
-                : new Date(r.timestamp).toISOString().split('T')[0]
-            );
-
-            const slotNum = idx + 1;
-            const startMins = (slotNum - 1) * 15;
-            const endMins = slotNum * 15;
-
-            const startH = String(Math.floor(startMins / 60) % 24).padStart(2, '0');
-            const startM = String(startMins % 60).padStart(2, '0');
-            const endH = String(Math.floor(endMins / 60) % 24).padStart(2, '0');
-            const endM = String(endMins % 60).padStart(2, '0');
-
-            const timeBlock = `${startH}:${startM} - ${endH}:${endM}`;
-            const hourNum = Math.floor((slotNum - 1) / 4) + 1;
-
-            const dem = r.forecast_demand !== null && r.forecast_demand !== undefined ? Number(r.forecast_demand) : 0;
-
-            return {
-              date: dateStr,
-              hour: String(hourNum).padStart(2, '0'),
-              timeBlock,
-              intervalNumber: slotNum,
-              demand: dem,
-              actualDemand: null,
-              meterNo: r.meter_id ? String(r.meter_id) : (meterNo || 'X2521837'),
-              meterName: r.meter_name ? String(r.meter_name) : undefined
-            };
-          });
+        const queryParams: any[] = [dates];
+        let meterCondition = '';
+        if (meterNo) {
+          meterCondition = 'AND meter_id = $2';
+          queryParams.push(meterNo);
         }
 
-        if (formatted.length > 0) {
+        const [records, actualMap] = await Promise.all([
+          prisma.$queryRawUnsafe(
+            `SELECT timestamp, (timestamp::date)::text as date_str, slot_number, forecasted_energy, meter_id, meter_name
+             FROM "forecasting"."consumer_demand_forecasting"
+             WHERE (timestamp::date)::text = ANY($1::text[])
+               AND forecasted_energy IS NOT NULL
+               ${meterCondition}
+             ORDER BY timestamp ASC, slot_number ASC`,
+            ...queryParams
+          ) as Promise<any[]>,
+          StarrocksService.getConsumerActualDemandByMeterMap(dates, meterNo)
+        ]);
 
+        formatted = records.map((r: any) => {
+          const dateStr = r.date_str || (
+            typeof r.timestamp === 'string'
+              ? r.timestamp.split('T')[0]
+              : new Date(r.timestamp).toISOString().split('T')[0]
+          );
+
+          const slotNum = Number(r.slot_number || 1);
+          const startMins = (slotNum - 1) * 15;
+          const endMins = slotNum * 15;
+
+          const startH = String(Math.floor(startMins / 60) % 24).padStart(2, '0');
+          const startM = String(startMins % 60).padStart(2, '0');
+          const endH = String(Math.floor(endMins / 60) % 24).padStart(2, '0');
+          const endM = String(endMins % 60).padStart(2, '0');
+
+          const timeBlock = `${startH}:${startM} - ${endH}:${endM}`;
+          const hourNum = Math.floor((slotNum - 1) / 4) + 1;
+
+          const rowMeterId = r.meter_id ? String(r.meter_id) : (meterNo || '');
+          const starrocksVal = rowMeterId
+            ? (actualMap.get(`${rowMeterId}_${dateStr}_${startH}:${startM}`) ?? actualMap.get(`${rowMeterId}_${dateStr}_${slotNum}`))
+            : undefined;
+          let actualVal: number | null = (starrocksVal !== undefined && starrocksVal !== null) ? starrocksVal : null;
+
+          // Strictly enforce: No actuals for future slots or future dates
+          const slotEpoch = new Date(r.timestamp).getTime();
+          if (!isNaN(slotEpoch) && slotEpoch > Date.now()) {
+            actualVal = null;
+          }
+
+          return {
+            date: dateStr,
+            hour: String(hourNum).padStart(2, '0'),
+            timeBlock,
+            intervalNumber: slotNum,
+            demand: Number(r.forecasted_energy),
+            actualDemand: actualVal,
+            meterNo: rowMeterId || undefined,
+            meterName: r.meter_name ? String(r.meter_name) : undefined
+          };
+        });
+
+        if (formatted.length > 0) {
           intervals.push(...this.aggregateDemandIntervals(formatted, interval));
         }
       }

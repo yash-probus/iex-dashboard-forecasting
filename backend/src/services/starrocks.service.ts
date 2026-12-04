@@ -117,4 +117,71 @@ export class StarrocksService {
 
     return actualMap;
   }
+
+  /**
+   * Fetch 15-minute consumer actual load data from StarRocks (prolt_load_data)
+   * strictly keyed by `${meter_number}_${YYYY-MM-DD}_${HH:mm}` and `${meter_number}_${YYYY-MM-DD}_${slot}`.
+   * Returns empty map if StarRocks is unreachable or has no records (no fallbacks).
+   */
+  public static async getConsumerActualDemandByMeterMap(dates: string[], meterNo?: string): Promise<Map<string, number>> {
+    const actualMap = new Map<string, number>();
+    if (!dates || dates.length === 0) return actualMap;
+
+    if (!this.isAvailable && Date.now() - this.lastCheckTime < this.CIRCUIT_BREAKER_INTERVAL_MS) {
+      return actualMap;
+    }
+
+    try {
+      const pool = this.getPool();
+      const params: any[] = [dates];
+      let meterCondition = '';
+      if (meterNo) {
+        meterCondition = 'AND meter_number = ?';
+        params.push(meterNo);
+      }
+
+      const [rows]: any = await pool.query(`
+        SELECT 
+          meter_number,
+          DATE_FORMAT(datetime_slot, '%Y-%m-%d') as date_str,
+          DATE_FORMAT(datetime_slot, '%H:%i') as time_str,
+          ROUND(MAX(block_apparent_energy * 0.4), 2) as total_apparent_kvah,
+          ROUND(MAX(block_active_energy * 0.4), 2) as total_active_kwh
+        FROM prolt_load_data 
+        WHERE DATE_FORMAT(datetime_slot, '%Y-%m-%d') IN (?)
+          AND meter_number IS NOT NULL AND meter_number != ''
+          ${meterCondition}
+        GROUP BY meter_number, datetime_slot, date_str, time_str
+        ORDER BY datetime_slot ASC
+      `, params);
+
+      if (Array.isArray(rows)) {
+        this.isAvailable = true;
+        this.lastCheckTime = Date.now();
+        rows.forEach((r: any) => {
+          const meter = String(r.meter_number).trim();
+          const dateStr = r.date_str;
+          const timeStr = r.time_str;
+          const rawVal = r.total_apparent_kvah ?? r.total_active_kwh;
+          if (rawVal === null || rawVal === undefined) return;
+          const val = Number(rawVal);
+          if (isNaN(val)) return;
+
+          actualMap.set(`${meter}_${dateStr}_${timeStr}`, val);
+
+          const parts = timeStr.split(':').map(Number);
+          if (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+            const intervalNum = Math.floor((parts[0] * 60 + parts[1]) / 15) + 1;
+            actualMap.set(`${meter}_${dateStr}_${intervalNum}`, val);
+          }
+        });
+      }
+    } catch (err: any) {
+      this.isAvailable = false;
+      this.lastCheckTime = Date.now();
+      console.warn('[StarrocksService] StarRocks unreachable (temporarily cooling down for 60s):', err.message);
+    }
+
+    return actualMap;
+  }
 }

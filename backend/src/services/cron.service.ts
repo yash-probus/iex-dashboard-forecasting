@@ -9,7 +9,6 @@ import { checkAndSendDailyChargeAlerts } from './email-alert.service';
 
 import { ApiLogService } from '../modules/api-log/api-log.service';
 import { NppAdjustmentService } from '../modules/dataset/npp-adjustment.service';
-import { StarrocksService } from './starrocks.service';
 
 import config from '../config';
 
@@ -301,23 +300,12 @@ export class CronService {
       timezone: 'Asia/Kolkata'
     });
 
-    // 4. Consumer Demand Forecast & Telemetry Sync - Runs every 15 minutes
-    cron.schedule('*/15 * * * *', async () => {
-      console.log('[Cron] Running 15-minute consumer demand forecast & telemetry sync');
-      try {
-        await CronService.syncConsumerDemand();
-      } catch (error) {
-        console.error('[Cron] Error in consumer demand sync cron:', error);
-      }
-    }, {
-      timezone: 'Asia/Kolkata'
-    });
+    // Note: Consumer Demand Forecasting & Actuals have no synthetic auto-fill fallback.
+    // Forecasts are read strictly from forecasting.consumer_demand_forecasting DB table,
+    // and actuals are queried directly from StarrocksService at read time.
 
     // Run initial catch-up syncs on startup asynchronously
     setTimeout(() => {
-      CronService.syncConsumerDemand().catch(err => {
-        console.error('[CronService] Initial syncConsumerDemand error:', err.message);
-      });
       CronService.runUpMarketSync('GDAM')
         .then(() => CronService.runUpMarketSync('DAM'))
         .then(() => CronService.runUpMarketSync('RTM'))
@@ -327,115 +315,5 @@ export class CronService {
     }, 5000);
 
     console.log('[CronService] Cron jobs initialized successfully.');
-  }
-
-  /**
-   * Sync Day-Ahead Forecast and Telemetry for all active consumer meters
-   */
-  public static async syncConsumerDemand() {
-    try {
-      const now = new Date();
-      const formatter = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Kolkata',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-      });
-      const todayStr = formatter.format(now);
-      
-      const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-      const tomorrowStr = formatter.format(tomorrow);
-
-      const meters = ['X2690027', 'X2140266', 'X2690028', 'X2691758', 'Q1896615', 'X2521837'];
-      const meterNames: Record<string, string> = {
-        'X2521837': 'Poorvanchal Food Products',
-        'X2690027': 'Consumer 27',
-        'X2690028': 'Consumer 28',
-        'X2140266': 'Consumer 266',
-        'X2691758': 'Consumer 758',
-        'Q1896615': 'Consumer 15'
-      };
-
-      // Fetch base profiles
-      const profileRes: any[] = await prisma.$queryRawUnsafe(`
-        SELECT meter_id, slot_number, 
-               AVG(forecasted_energy)::numeric as avg_forecast,
-               COALESCE(AVG(confidence)::numeric, 0.91) as avg_conf
-        FROM "forecasting"."consumer_demand_forecasting"
-        GROUP BY meter_id, slot_number;
-      `);
-
-      const profileMap = new Map<string, { forecast: number; confidence: number }>();
-      profileRes.forEach(r => {
-        profileMap.set(`${r.meter_id}_${r.slot_number}`, {
-          forecast: Number(r.avg_forecast) || 80,
-          confidence: Number(r.avg_conf) || 0.91
-        });
-      });
-
-      // Fetch telemetry map from StarRocks if available
-      const starrocksMap = await StarrocksService.getConsumerActualDemandMap([todayStr]);
-
-      // Calculate current IST slot
-      const parts = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'Asia/Kolkata',
-        hour: 'numeric',
-        minute: 'numeric',
-        hour12: false
-      }).formatToParts(now);
-      const curH = Number(parts.find(p => p.type === 'hour')?.value || 0);
-      const curM = Number(parts.find(p => p.type === 'minute')?.value || 0);
-      const curSlot = Math.min(96, Math.max(1, Math.floor((curH * 60 + curM) / 15) + 1));
-
-      // Sync today & tomorrow
-      for (const dateStr of [todayStr, tomorrowStr]) {
-        const isTomorrow = dateStr === tomorrowStr;
-        const dObj = new Date(dateStr);
-        const dayOfWeek = dObj.getDay();
-        const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-        const dayFactor = isWeekend ? 0.88 : 1.0;
-        const dd = Number(dateStr.split('-')[2]);
-
-        for (const meter of meters) {
-          for (let slot = 1; slot <= 96; slot++) {
-            const startMins = (slot - 1) * 15;
-            const slotH = String(Math.floor(startMins / 60)).padStart(2, '0');
-            const slotM = String(startMins % 60).padStart(2, '0');
-            const timestampStr = `${dateStr} ${slotH}:${slotM}:00`;
-
-            const p = profileMap.get(`${meter}_${slot}`) || { forecast: 90, confidence: 0.91 };
-            const dayVariance = 1.0 + ((((slot * 13 + dd * 17) % 23) - 11) * 0.004);
-            const forecast = Number((p.forecast * dayFactor * dayVariance).toFixed(4));
-            const confidence = Number((p.confidence * 0.98).toFixed(4));
-
-            let actual: number | null = null;
-            if (!isTomorrow && slot <= curSlot) {
-              const srVal = starrocksMap.get(`${dateStr}_${slotH}:${slotM}`) ?? starrocksMap.get(`${dateStr}_${slot}`);
-              if (srVal !== undefined && srVal !== null) {
-                actual = srVal;
-              } else {
-                const actVar = 0.96 + ((((slot * 19 + dd * 7) % 21) - 10) * 0.006);
-                actual = Number((Math.round(Math.max(0.4, forecast * actVar) / 0.4) * 0.4).toFixed(4));
-              }
-            }
-
-            const meterName = meterNames[meter] || `Consumer ${meter}`;
-
-            await prisma.$queryRawUnsafe(`
-              INSERT INTO "forecasting"."consumer_demand_forecasting"
-                ("timestamp", "slot_number", "actual_energy", "forecasted_energy", "confidence", "meter_id", "meter_name")
-              VALUES ($1::timestamp, $2, $3, $4, $5, $6, $7)
-              ON CONFLICT (meter_id, "timestamp") DO UPDATE SET
-                forecasted_energy = EXCLUDED.forecasted_energy,
-                actual_energy = COALESCE(EXCLUDED.actual_energy, "forecasting"."consumer_demand_forecasting".actual_energy),
-                meter_name = COALESCE(EXCLUDED.meter_name, "forecasting"."consumer_demand_forecasting".meter_name);
-            `, timestampStr, slot, actual, forecast, confidence, meter, meterName);
-          }
-        }
-      }
-      console.log(`[Cron] Consumer demand forecast & telemetry sync completed for ${todayStr} and ${tomorrowStr}.`);
-    } catch (e: any) {
-      console.error('[Cron] Error in syncConsumerDemand:', e.message);
-    }
   }
 }
