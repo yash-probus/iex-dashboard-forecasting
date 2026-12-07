@@ -119,9 +119,10 @@ export class StarrocksService {
   }
 
   /**
-   * Fetch 15-minute consumer actual load data from StarRocks (prolt_load_data)
+   * Fetch 15-minute consumer actual apparent load data from StarRocks (prolt_load_data)
    * strictly keyed by `${meter_number}_${YYYY-MM-DD}_${HH:mm}` and `${meter_number}_${YYYY-MM-DD}_${slot}`.
-   * Returns empty map if StarRocks is unreachable or has no records (no fallbacks).
+   * Uses raw block_apparent_energy (no * 0.4 multiplier, no active_energy fallback).
+   * Returns empty map if StarRocks is unreachable or block_apparent_energy is NULL.
    */
   public static async getConsumerActualDemandByMeterMap(dates: string[], meterNo?: string): Promise<Map<string, number>> {
     const actualMap = new Map<string, number>();
@@ -145,11 +146,11 @@ export class StarrocksService {
           meter_number,
           DATE_FORMAT(datetime_slot, '%Y-%m-%d') as date_str,
           DATE_FORMAT(datetime_slot, '%H:%i') as time_str,
-          ROUND(MAX(block_apparent_energy * 0.4), 2) as total_apparent_kvah,
-          ROUND(MAX(block_active_energy * 0.4), 2) as total_active_kwh
+          ROUND(MAX(block_apparent_energy), 2) as total_apparent_energy
         FROM prolt_load_data 
         WHERE DATE_FORMAT(datetime_slot, '%Y-%m-%d') IN (?)
           AND meter_number IS NOT NULL AND meter_number != ''
+          AND block_apparent_energy IS NOT NULL
           ${meterCondition}
         GROUP BY meter_number, datetime_slot, date_str, time_str
         ORDER BY datetime_slot ASC
@@ -162,7 +163,7 @@ export class StarrocksService {
           const meter = String(r.meter_number).trim();
           const dateStr = r.date_str;
           const timeStr = r.time_str;
-          const rawVal = r.total_apparent_kvah ?? r.total_active_kwh;
+          const rawVal = r.total_apparent_energy;
           if (rawVal === null || rawVal === undefined) return;
           const val = Number(rawVal);
           if (isNaN(val)) return;

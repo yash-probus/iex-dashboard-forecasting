@@ -91,8 +91,8 @@ export default function DemandForecastPage() {
   const isGeneration = path.includes('/forecast/generation');
 
   const subType = isConsumer ? 'consumer' : isAllIndia ? 'all-india' : 'npp';
-  const unitLabel = isConsumer ? 'kVA' : 'MW';
-  const energyUnitLabel = isConsumer ? 'kWh' : 'MWh';
+  const unitLabel = isConsumer ? 'kVAh' : 'MW';
+  const energyUnitLabel = isConsumer ? 'kVAh' : 'MWh';
 
   const title = isConsumer
     ? 'Consumer Demand Forecast'
@@ -294,7 +294,7 @@ export default function DemandForecastPage() {
     }));
   }, [data, meterFilter, isConsumer, availableMeters, meterNameMap]);
 
-  // Computed summary KPIs
+  // Computed summary KPIs (MAE/WMAPE strictly computed over slots where actual exists)
   const computedMetrics = useMemo(() => {
     if (processedData.length === 0) {
       return {
@@ -307,6 +307,43 @@ export default function DemandForecastPage() {
       };
     }
 
+    const isCombinedConsumer = isConsumer && meterFilter === 'all' && availableMeters.length > 0;
+    const metricRows = isCombinedConsumer
+      ? (() => {
+          const slotMap = new Map<string, { forecastMatched: number; forecastAll: number; actual: number | null }>();
+          processedData.forEach((r) => {
+            const key = `${r.date}_${r.timeBlock || r.intervalNumber || 1}`;
+            const f = Number(r.demand ?? r.generation ?? 0);
+            const act = r.actualDemand ?? r.actualGeneration;
+            const a = act !== null && act !== undefined && !isNaN(Number(act)) ? Number(act) : null;
+            if (!slotMap.has(key)) {
+              slotMap.set(key, {
+                forecastMatched: a !== null ? f : 0,
+                forecastAll: f,
+                actual: a,
+              });
+            } else {
+              const item = slotMap.get(key)!;
+              item.forecastAll += f;
+              if (a !== null) {
+                item.forecastMatched += f;
+                item.actual = (item.actual ?? 0) + a;
+              }
+            }
+          });
+          return Array.from(slotMap.values()).map((s) => ({
+            demand: s.actual !== null ? s.forecastMatched : s.forecastAll,
+            actualDemand: s.actual,
+          }));
+        })()
+      : processedData.map((r) => {
+          const act = r.actualDemand ?? r.actualGeneration;
+          return {
+            demand: Number(r.demand ?? r.generation ?? 0),
+            actualDemand: act !== null && act !== undefined && !isNaN(Number(act)) ? Number(act) : null,
+          };
+        });
+
     let sum = 0;
     let min = Infinity;
     let max = -Infinity;
@@ -314,62 +351,65 @@ export default function DemandForecastPage() {
     let countActual = 0;
     let absDiffSum = 0;
 
-    processedData.forEach((r) => {
-      const d = Number(r.demand ?? r.generation ?? 0);
+    metricRows.forEach((r) => {
+      const d = r.demand;
       sum += d;
       if (d < min) min = d;
       if (d > max) max = d;
 
-      const act = r.actualDemand ?? r.actualGeneration;
-      if (act !== null && act !== undefined && !isNaN(Number(act))) {
-        const a = Number(act);
+      if (r.actualDemand !== null) {
+        const a = r.actualDemand;
         actualSum += a;
         countActual++;
         absDiffSum += Math.abs(a - d);
       }
     });
 
-    const avg = processedData.length > 0 ? sum / processedData.length : 0;
-    const mae = countActual > 0 ? (absDiffSum / countActual).toFixed(2) : (analytics.mae ?? 'N/A');
-    const wmape = actualSum > 0 ? `${((absDiffSum / actualSum) * 100).toFixed(2)}%` : (analytics.wmape ?? 'N/A');
+    const avg = metricRows.length > 0 ? sum / metricRows.length : 0;
+    const mae = countActual > 0 ? (absDiffSum / countActual).toFixed(2) : 'N/A';
+    const wmape = actualSum > 0 ? `${((absDiffSum / actualSum) * 100).toFixed(2)}%` : 'N/A';
 
     return {
       avg: Number(avg.toFixed(2)),
       min: min === Infinity ? 0 : Number(min.toFixed(2)),
       max: max === -Infinity ? 0 : Number(max.toFixed(2)),
-      totalEnergy: analytics.totalEnergyKwh ?? Math.round(sum * 0.25),
+      totalEnergy: isConsumer ? Math.round(sum) : Math.round(sum * 0.25),
       mae,
       wmape,
     };
-  }, [processedData, analytics]);
+  }, [processedData, analytics, isConsumer, meterFilter, availableMeters]);
 
-  // Chart data formatting
+  // Chart data formatting (Combined view sums forecast only across meters that have actuals when actual exists)
   const chartData = useMemo(() => {
-    // If aggregate/distinct timeBlocks are needed:
-    const map = new Map<string, { timeBlock: string; forecast: number; actual: number | null; count: number }>();
+    const map = new Map<string, { timeBlock: string; forecastMatched: number; forecastAll: number; actual: number | null }>();
     processedData.forEach((r) => {
       const tb = r.timeBlock || `Slot ${r.intervalNumber || 1}`;
       const f = Number(r.demand ?? r.generation ?? 0);
       const a = r.actualDemand !== null && r.actualDemand !== undefined ? Number(r.actualDemand) : null;
 
       if (!map.has(tb)) {
-        map.set(tb, { timeBlock: tb, forecast: f, actual: a, count: 1 });
+        map.set(tb, {
+          timeBlock: tb,
+          forecastMatched: a !== null ? f : 0,
+          forecastAll: f,
+          actual: a,
+        });
       } else {
         const item = map.get(tb)!;
-        item.forecast += f;
+        item.forecastAll += f;
         if (a !== null) {
+          item.forecastMatched += f;
           item.actual = (item.actual ?? 0) + a;
         }
-        item.count += 1;
       }
     });
 
     return Array.from(map.values()).map((item) => ({
       timeBlock: item.timeBlock,
-      forecast: Number((item.forecast / (meterFilter === 'all' && isConsumer && availableMeters.length > 0 ? 1 : 1)).toFixed(2)),
-      actual: item.actual !== null ? Number((item.actual).toFixed(2)) : null,
+      forecast: Number((item.actual !== null ? item.forecastMatched : item.forecastAll).toFixed(2)),
+      actual: item.actual !== null ? Number(item.actual.toFixed(2)) : null,
     }));
-  }, [processedData, meterFilter, isConsumer, availableMeters]);
+  }, [processedData]);
 
   // Table filtering and pagination
   const tableRows = useMemo(() => {
@@ -405,8 +445,8 @@ export default function DemandForecastPage() {
         : []),
       { field: 'hour', headerName: 'Hour' },
       { field: 'timeBlock', headerName: 'Time Block' },
-      { field: 'demand', headerName: `Forecasted ${isConsumer ? 'Apparent Energy (kVA)' : 'Demand (MW)'}` },
-      { field: 'actualDemand', headerName: `Actual ${isConsumer ? 'Apparent Energy (kVA)' : 'Demand (MW)'}` },
+      { field: 'demand', headerName: `Forecasted ${isConsumer ? 'Apparent Energy (kVAh)' : 'Demand (MW)'}` },
+      { field: 'actualDemand', headerName: `Actual ${isConsumer ? 'Apparent Energy (kVAh)' : 'Demand (MW)'}` },
     ];
     exportToCSV(processedData, filename, columns);
   };

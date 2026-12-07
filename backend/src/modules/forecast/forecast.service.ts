@@ -899,7 +899,40 @@ export class ForecastService {
 
 
 
-    // Analytics computation
+    // Analytics computation (for Consumer Combined mode, sum per timeBlock over meters with actuals first)
+    const analyticsRows: Array<{ demand: number; actualDemand: number | null }> =
+      !isAllIndia && !meterNo
+        ? (() => {
+            const slotMap = new Map<string, { forecastMatched: number; forecastAll: number; actual: number | null }>();
+            for (const row of intervals) {
+              const key = `${row.date}_${row.timeBlock || row.intervalNumber}`;
+              const dem = Number(row.demand ?? 0);
+              const act = row.actualDemand !== null && row.actualDemand !== undefined ? Number(row.actualDemand) : null;
+              if (!slotMap.has(key)) {
+                slotMap.set(key, {
+                  forecastMatched: act !== null ? dem : 0,
+                  forecastAll: dem,
+                  actual: act
+                });
+              } else {
+                const entry = slotMap.get(key)!;
+                entry.forecastAll += dem;
+                if (act !== null) {
+                  entry.forecastMatched += dem;
+                  entry.actual = (entry.actual ?? 0) + act;
+                }
+              }
+            }
+            return Array.from(slotMap.values()).map(s => ({
+              demand: s.actual !== null ? s.forecastMatched : s.forecastAll,
+              actualDemand: s.actual
+            }));
+          })()
+        : intervals.map(row => ({
+            demand: Number(row.demand ?? 0),
+            actualDemand: row.actualDemand !== null && row.actualDemand !== undefined ? Number(row.actualDemand) : null
+          }));
+
     let sumDemand = 0;
     let maxDemand = -Infinity;
     let minDemand = Infinity;
@@ -910,10 +943,10 @@ export class ForecastService {
     let errorCount = 0;
     let actualCount = 0;
 
-    for (const row of intervals) {
+    for (const row of analyticsRows) {
       const dem = row.demand;
-      const actual = row.actualDemand !== null && row.actualDemand !== undefined ? Number(row.actualDemand) : null;
-      
+      const actual = row.actualDemand;
+
       sumDemand += dem;
       if (dem > maxDemand) maxDemand = dem;
       if (dem < minDemand) minDemand = dem;
@@ -923,7 +956,7 @@ export class ForecastService {
         actualCount++;
         const absErr = Math.abs(actual - dem);
         sumAbsoluteError += absErr;
-        
+
         if (actual > 0) {
           sumPercentageError += (absErr / actual);
           errorCount++;
@@ -931,7 +964,7 @@ export class ForecastService {
       }
     }
 
-    const averageDemand = intervals.length > 0 ? sumDemand / intervals.length : 0;
+    const averageDemand = analyticsRows.length > 0 ? sumDemand / analyticsRows.length : 0;
     const mae = actualCount > 0 ? sumAbsoluteError / actualCount : null;
     const mape = errorCount > 0 ? (sumPercentageError / errorCount) * 100 : null;
     const wmape = sumActualDemand > 0 ? (sumAbsoluteError / sumActualDemand) * 100 : null;
@@ -942,7 +975,7 @@ export class ForecastService {
         averageDemand: Math.round(averageDemand),
         maxDemand: maxDemand === -Infinity ? 0 : maxDemand,
         minDemand: minDemand === Infinity ? 0 : minDemand,
-        totalEnergyKwh: Math.round(sumDemand * 0.25), // assuming 15min intervals for total energy integration
+        totalEnergyKwh: isAllIndia ? Math.round(sumDemand * 0.25) : Math.round(sumDemand),
         mape: mape !== null ? `${mape.toFixed(2)}%` : 'N/A',
         mae: mae !== null ? parseFloat(mae.toFixed(2)) : 'N/A',
         wmape: wmape !== null ? `${wmape.toFixed(2)}%` : 'N/A'
@@ -953,63 +986,83 @@ export class ForecastService {
   private static aggregateDemandIntervals(records: DemandForecastIntervalData[], interval: string): DemandForecastIntervalData[] {
     if (interval === '15min') return records;
 
+    // Partition by meterNo when multiple meters are present so combined views don't collapse distinct meters
+    const meterBuckets = new Map<string, DemandForecastIntervalData[]>();
+    for (const r of records) {
+      const mKey = r.meterNo || '__SINGLE__';
+      if (!meterBuckets.has(mKey)) meterBuckets.set(mKey, []);
+      meterBuckets.get(mKey)!.push(r);
+    }
+
     if (interval === 'hourly') {
       const hourlyData: DemandForecastIntervalData[] = [];
-      for (let h = 0; h < 24; h++) {
-        const hourStr = h.toString().padStart(2, '0');
-        const hourRecords = records.filter(r => parseInt(r.hour) === h + 1);
-        if (hourRecords.length === 0) continue;
+      for (const meterRecords of meterBuckets.values()) {
+        const dates = Array.from(new Set(meterRecords.map(r => r.date)));
+        for (const dateStr of dates) {
+          const dayRecords = meterRecords.filter(r => r.date === dateStr);
+          for (let h = 0; h < 24; h++) {
+            const hourStr = h.toString().padStart(2, '0');
+            const hourRecords = dayRecords.filter(r => parseInt(r.hour) === h + 1);
+            if (hourRecords.length === 0) continue;
 
-        const avgDemand = hourRecords.reduce((acc, r) => acc + r.demand, 0) / hourRecords.length;
+            const validActuals = hourRecords.filter(r => r.actualDemand !== null && r.actualDemand !== undefined);
+            // Compute forecast & actual strictly over slots where actual exists whenever any actual is available
+            const sourceRows = validActuals.length > 0 ? validActuals : hourRecords;
+            const avgDemand = sourceRows.reduce((acc, r) => acc + r.demand, 0) / sourceRows.length;
 
-        let avgActual: number | null = null;
-        const validActuals = hourRecords.filter(r => r.actualDemand !== null && r.actualDemand !== undefined);
-        if (validActuals.length > 0) {
-          avgActual = validActuals.reduce((acc, r) => acc + (r.actualDemand || 0), 0) / validActuals.length;
+            const avgActual = validActuals.length > 0
+              ? validActuals.reduce((acc, r) => acc + (r.actualDemand || 0), 0) / validActuals.length
+              : null;
+
+            hourlyData.push({
+              date: dateStr,
+              hour: hourStr,
+              timeBlock: `${hourStr}:00 - ${(h + 1).toString().padStart(2, '0')}:00`,
+              intervalNumber: h + 1,
+              demand: parseFloat(avgDemand.toFixed(2)),
+              actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
+              meterNo: hourRecords[0].meterNo,
+              meterName: hourRecords[0].meterName
+            });
+          }
         }
-
-        hourlyData.push({
-          date: hourRecords[0].date,
-          hour: hourStr,
-          timeBlock: `${hourStr}:00 - ${(h + 1).toString().padStart(2, '0')}:00`,
-          intervalNumber: h + 1,
-          demand: parseFloat(avgDemand.toFixed(2)),
-          actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
-          meterNo: hourRecords[0].meterNo,
-          meterName: hourRecords[0].meterName
-        });
       }
       return hourlyData;
     }
 
     if (interval === 'daily') {
-      const dailyMap: { [date: string]: DemandForecastIntervalData[] } = {};
-      records.forEach(r => {
-        if (!dailyMap[r.date]) dailyMap[r.date] = [];
-        dailyMap[r.date].push(r);
-      });
+      const dailyData: DemandForecastIntervalData[] = [];
+      for (const meterRecords of meterBuckets.values()) {
+        const dailyMap: { [date: string]: DemandForecastIntervalData[] } = {};
+        meterRecords.forEach(r => {
+          if (!dailyMap[r.date]) dailyMap[r.date] = [];
+          dailyMap[r.date].push(r);
+        });
 
-      return Object.keys(dailyMap).map(date => {
-        const dateRecords = dailyMap[date];
-        const avgDemand = dateRecords.reduce((acc, r) => acc + r.demand, 0) / dateRecords.length;
+        for (const date of Object.keys(dailyMap)) {
+          const dateRecords = dailyMap[date];
+          const validActuals = dateRecords.filter(r => r.actualDemand !== null && r.actualDemand !== undefined);
+          // Compute daily forecast & actual strictly over slots where actual exists whenever any actual is available
+          const sourceRows = validActuals.length > 0 ? validActuals : dateRecords;
+          const avgDemand = sourceRows.reduce((acc, r) => acc + r.demand, 0) / sourceRows.length;
 
-        let avgActual: number | null = null;
-        const validActuals = dateRecords.filter(r => r.actualDemand !== null && r.actualDemand !== undefined);
-        if (validActuals.length > 0) {
-          avgActual = validActuals.reduce((acc, r) => acc + (r.actualDemand || 0), 0) / validActuals.length;
+          const avgActual = validActuals.length > 0
+            ? validActuals.reduce((acc, r) => acc + (r.actualDemand || 0), 0) / validActuals.length
+            : null;
+
+          dailyData.push({
+            date,
+            hour: '24',
+            timeBlock: 'Full Day',
+            intervalNumber: 1,
+            demand: parseFloat(avgDemand.toFixed(2)),
+            actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
+            meterNo: dateRecords[0]?.meterNo,
+            meterName: dateRecords[0]?.meterName
+          });
         }
-
-        return {
-          date,
-          hour: '24',
-          timeBlock: 'Full Day',
-          intervalNumber: 1,
-          demand: parseFloat(avgDemand.toFixed(2)),
-          actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
-          meterNo: dateRecords[0]?.meterNo,
-          meterName: dateRecords[0]?.meterName
-        };
-      });
+      }
+      return dailyData;
     }
 
     return records;
