@@ -26,7 +26,7 @@ export interface DemandForecastIntervalData {
   hour: string;
   timeBlock: string;
   intervalNumber: number;
-  demand: number; // in MW or kW
+  demand: number | null; // in MW or kVAh (null when only actuals exist without DB forecast)
   actualDemand?: number | null;
   frequency?: number; // in Hz
   meterNo?: string;
@@ -823,7 +823,8 @@ export class ForecastService {
           }
         }
       } else {
-        // Consumer demand: strictly read forecasts from PostgreSQL and actuals strictly from StarrocksService (no fallbacks)
+        // Consumer demand: strictly read forecasts from PostgreSQL and actuals strictly from StarrocksService (no fallbacks).
+        // Dates/slots present in StarRocks without PostgreSQL forecasts still show live StarRocks actuals with demand: null.
         let formatted: DemandForecastIntervalData[] = [];
 
         const queryParams: any[] = [dates];
@@ -833,7 +834,7 @@ export class ForecastService {
           queryParams.push(meterNo);
         }
 
-        const [records, actualMap] = await Promise.all([
+        const [records, starrocksData, meterRows] = await Promise.all([
           prisma.$queryRawUnsafe(
             `SELECT timestamp, (timestamp::date)::text as date_str, slot_number, forecasted_energy, meter_id, meter_name
              FROM "forecasting"."consumer_demand_forecasting"
@@ -843,8 +844,36 @@ export class ForecastService {
              ORDER BY timestamp ASC, slot_number ASC`,
             ...queryParams
           ) as Promise<any[]>,
-          StarrocksService.getConsumerActualDemandByMeterMap(dates, meterNo)
+          StarrocksService.getConsumerActualDemandData(dates, meterNo),
+          prisma.$queryRawUnsafe(
+            `SELECT meter_id, meter_name FROM "forecasting"."consumer_meters"`
+          ).catch(() => []) as Promise<Array<{ meter_id: string; meter_name: string }>>
         ]);
+
+        const meterNameLookup = new Map<string, string>();
+        if (Array.isArray(meterRows)) {
+          meterRows.forEach(m => {
+            if (m.meter_id && m.meter_name) meterNameLookup.set(String(m.meter_id), String(m.meter_name));
+          });
+        }
+
+        const actualMap = starrocksData.map;
+        const seenKeys = new Set<string>();
+
+        const formatSlotMeta = (slotNum: number) => {
+          const startMins = (slotNum - 1) * 15;
+          const endMins = slotNum * 15;
+          const startH = String(Math.floor(startMins / 60) % 24).padStart(2, '0');
+          const startM = String(startMins % 60).padStart(2, '0');
+          const endH = String(Math.floor(endMins / 60) % 24).padStart(2, '0');
+          const endM = String(endMins % 60).padStart(2, '0');
+          return {
+            startH,
+            startM,
+            timeBlock: `${startH}:${startM} - ${endH}:${endM}`,
+            hour: String(Math.floor((slotNum - 1) / 4) + 1).padStart(2, '0')
+          };
+        };
 
         formatted = records.map((r: any) => {
           const dateStr = r.date_str || (
@@ -854,18 +883,13 @@ export class ForecastService {
           );
 
           const slotNum = Number(r.slot_number || 1);
-          const startMins = (slotNum - 1) * 15;
-          const endMins = slotNum * 15;
-
-          const startH = String(Math.floor(startMins / 60) % 24).padStart(2, '0');
-          const startM = String(startMins % 60).padStart(2, '0');
-          const endH = String(Math.floor(endMins / 60) % 24).padStart(2, '0');
-          const endM = String(endMins % 60).padStart(2, '0');
-
-          const timeBlock = `${startH}:${startM} - ${endH}:${endM}`;
-          const hourNum = Math.floor((slotNum - 1) / 4) + 1;
+          const { startH, startM, timeBlock, hour } = formatSlotMeta(slotNum);
 
           const rowMeterId = r.meter_id ? String(r.meter_id) : (meterNo || '');
+          if (rowMeterId) {
+            seenKeys.add(`${rowMeterId}_${dateStr}_${slotNum}`);
+          }
+
           const starrocksVal = rowMeterId
             ? (actualMap.get(`${rowMeterId}_${dateStr}_${startH}:${startM}`) ?? actualMap.get(`${rowMeterId}_${dateStr}_${slotNum}`))
             : undefined;
@@ -879,14 +903,42 @@ export class ForecastService {
 
           return {
             date: dateStr,
-            hour: String(hourNum).padStart(2, '0'),
+            hour,
             timeBlock,
             intervalNumber: slotNum,
             demand: Number(r.forecasted_energy),
             actualDemand: actualVal,
             meterNo: rowMeterId || undefined,
-            meterName: r.meter_name ? String(r.meter_name) : undefined
+            meterName: r.meter_name ? String(r.meter_name) : (rowMeterId ? meterNameLookup.get(rowMeterId) : undefined)
           };
+        });
+
+        // Include StarRocks-only readings (e.g. dates after DB forecasts stop) with demand: null (no forecast fallback)
+        for (const sr of starrocksData.rows) {
+          const key = `${sr.meterNo}_${sr.dateStr}_${sr.slotNum}`;
+          if (seenKeys.has(key)) continue;
+
+          const { startH, startM, timeBlock, hour } = formatSlotMeta(sr.slotNum);
+          const slotEpoch = new Date(`${sr.dateStr}T${startH}:${startM}:00+05:30`).getTime();
+          if (!isNaN(slotEpoch) && slotEpoch > Date.now()) continue;
+
+          seenKeys.add(key);
+          formatted.push({
+            date: sr.dateStr,
+            hour,
+            timeBlock,
+            intervalNumber: sr.slotNum,
+            demand: null,
+            actualDemand: sr.value,
+            meterNo: sr.meterNo,
+            meterName: meterNameLookup.get(sr.meterNo)
+          });
+        }
+
+        formatted.sort((a, b) => {
+          if (a.date !== b.date) return a.date.localeCompare(b.date);
+          if (a.intervalNumber !== b.intervalNumber) return a.intervalNumber - b.intervalNumber;
+          return (a.meterNo || '').localeCompare(b.meterNo || '');
         });
 
         if (formatted.length > 0) {
@@ -900,40 +952,51 @@ export class ForecastService {
 
 
     // Analytics computation (for Consumer Combined mode, sum per timeBlock over meters with actuals first)
-    const analyticsRows: Array<{ demand: number; actualDemand: number | null }> =
+    const analyticsRows: Array<{ demand: number | null; actualDemand: number | null }> =
       !isAllIndia && !meterNo
         ? (() => {
-            const slotMap = new Map<string, { forecastMatched: number; forecastAll: number; actual: number | null }>();
+            const slotMap = new Map<string, { forecastMatched: number; hasMatchedForecast: boolean; forecastAll: number; hasAnyForecast: boolean; actual: number | null }>();
             for (const row of intervals) {
               const key = `${row.date}_${row.timeBlock || row.intervalNumber}`;
-              const dem = Number(row.demand ?? 0);
+              const dem = row.demand !== null && row.demand !== undefined ? Number(row.demand) : null;
               const act = row.actualDemand !== null && row.actualDemand !== undefined ? Number(row.actualDemand) : null;
               if (!slotMap.has(key)) {
                 slotMap.set(key, {
-                  forecastMatched: act !== null ? dem : 0,
-                  forecastAll: dem,
+                  forecastMatched: act !== null && dem !== null ? dem : 0,
+                  hasMatchedForecast: act !== null && dem !== null,
+                  forecastAll: dem !== null ? dem : 0,
+                  hasAnyForecast: dem !== null,
                   actual: act
                 });
               } else {
                 const entry = slotMap.get(key)!;
-                entry.forecastAll += dem;
+                if (dem !== null) {
+                  entry.forecastAll += dem;
+                  entry.hasAnyForecast = true;
+                }
                 if (act !== null) {
-                  entry.forecastMatched += dem;
+                  if (dem !== null) {
+                    entry.forecastMatched += dem;
+                    entry.hasMatchedForecast = true;
+                  }
                   entry.actual = (entry.actual ?? 0) + act;
                 }
               }
             }
             return Array.from(slotMap.values()).map(s => ({
-              demand: s.actual !== null ? s.forecastMatched : s.forecastAll,
+              demand: s.actual !== null
+                ? (s.hasMatchedForecast ? s.forecastMatched : null)
+                : (s.hasAnyForecast ? s.forecastAll : null),
               actualDemand: s.actual
             }));
           })()
         : intervals.map(row => ({
-            demand: Number(row.demand ?? 0),
+            demand: row.demand !== null && row.demand !== undefined ? Number(row.demand) : null,
             actualDemand: row.actualDemand !== null && row.actualDemand !== undefined ? Number(row.actualDemand) : null
           }));
 
     let sumDemand = 0;
+    let forecastCount = 0;
     let maxDemand = -Infinity;
     let minDemand = Infinity;
 
@@ -947,11 +1010,14 @@ export class ForecastService {
       const dem = row.demand;
       const actual = row.actualDemand;
 
-      sumDemand += dem;
-      if (dem > maxDemand) maxDemand = dem;
-      if (dem < minDemand) minDemand = dem;
+      if (dem !== null) {
+        sumDemand += dem;
+        forecastCount++;
+        if (dem > maxDemand) maxDemand = dem;
+        if (dem < minDemand) minDemand = dem;
+      }
 
-      if (actual !== null) {
+      if (actual !== null && dem !== null) {
         sumActualDemand += actual;
         actualCount++;
         const absErr = Math.abs(actual - dem);
@@ -964,7 +1030,7 @@ export class ForecastService {
       }
     }
 
-    const averageDemand = analyticsRows.length > 0 ? sumDemand / analyticsRows.length : 0;
+    const averageDemand = forecastCount > 0 ? sumDemand / forecastCount : 0;
     const mae = actualCount > 0 ? sumAbsoluteError / actualCount : null;
     const mape = errorCount > 0 ? (sumPercentageError / errorCount) * 100 : null;
     const wmape = sumActualDemand > 0 ? (sumAbsoluteError / sumActualDemand) * 100 : null;
@@ -1008,7 +1074,10 @@ export class ForecastService {
             const validActuals = hourRecords.filter(r => r.actualDemand !== null && r.actualDemand !== undefined);
             // Compute forecast & actual strictly over slots where actual exists whenever any actual is available
             const sourceRows = validActuals.length > 0 ? validActuals : hourRecords;
-            const avgDemand = sourceRows.reduce((acc, r) => acc + r.demand, 0) / sourceRows.length;
+            const validForecasts = sourceRows.filter(r => r.demand !== null && r.demand !== undefined);
+            const avgDemand = validForecasts.length > 0
+              ? validForecasts.reduce((acc, r) => acc + Number(r.demand), 0) / validForecasts.length
+              : null;
 
             const avgActual = validActuals.length > 0
               ? validActuals.reduce((acc, r) => acc + (r.actualDemand || 0), 0) / validActuals.length
@@ -1019,7 +1088,7 @@ export class ForecastService {
               hour: hourStr,
               timeBlock: `${hourStr}:00 - ${(h + 1).toString().padStart(2, '0')}:00`,
               intervalNumber: h + 1,
-              demand: parseFloat(avgDemand.toFixed(2)),
+              demand: avgDemand !== null ? parseFloat(avgDemand.toFixed(2)) : null,
               actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
               meterNo: hourRecords[0].meterNo,
               meterName: hourRecords[0].meterName
@@ -1044,7 +1113,10 @@ export class ForecastService {
           const validActuals = dateRecords.filter(r => r.actualDemand !== null && r.actualDemand !== undefined);
           // Compute daily forecast & actual strictly over slots where actual exists whenever any actual is available
           const sourceRows = validActuals.length > 0 ? validActuals : dateRecords;
-          const avgDemand = sourceRows.reduce((acc, r) => acc + r.demand, 0) / sourceRows.length;
+          const validForecasts = sourceRows.filter(r => r.demand !== null && r.demand !== undefined);
+          const avgDemand = validForecasts.length > 0
+            ? validForecasts.reduce((acc, r) => acc + Number(r.demand), 0) / validForecasts.length
+            : null;
 
           const avgActual = validActuals.length > 0
             ? validActuals.reduce((acc, r) => acc + (r.actualDemand || 0), 0) / validActuals.length
@@ -1055,7 +1127,7 @@ export class ForecastService {
             hour: '24',
             timeBlock: 'Full Day',
             intervalNumber: 1,
-            demand: parseFloat(avgDemand.toFixed(2)),
+            demand: avgDemand !== null ? parseFloat(avgDemand.toFixed(2)) : null,
             actualDemand: avgActual !== null ? parseFloat(avgActual.toFixed(2)) : null,
             meterNo: dateRecords[0]?.meterNo,
             meterName: dateRecords[0]?.meterName
@@ -1197,13 +1269,19 @@ export class ForecastService {
       } catch (e) { return []; }
     } else if (market.toUpperCase() === 'CONSUMER') {
       try {
-        const rows: Array<{ date_str: string }> = await prisma.$queryRawUnsafe(
-          `SELECT DISTINCT (timestamp::date)::text as date_str
-           FROM "forecasting"."consumer_demand_forecasting"
-           WHERE timestamp IS NOT NULL
-           ORDER BY date_str DESC`
-        );
-        return rows.map(r => r.date_str);
+        const [pgRows, srDates] = await Promise.all([
+          prisma.$queryRawUnsafe(
+            `SELECT DISTINCT (timestamp::date)::text as date_str
+             FROM "forecasting"."consumer_demand_forecasting"
+             WHERE timestamp IS NOT NULL
+             ORDER BY date_str DESC`
+          ) as Promise<Array<{ date_str: string }>>,
+          StarrocksService.getConsumerAvailableDates()
+        ]);
+        const allDates = new Set<string>();
+        pgRows.forEach(r => { if (r.date_str) allDates.add(r.date_str); });
+        srDates.forEach(d => { if (d) allDates.add(d); });
+        return Array.from(allDates).sort((a, b) => b.localeCompare(a));
       } catch (e) { return []; }
     } else if (market.toUpperCase() === 'ALL-INDIA') {
       try {

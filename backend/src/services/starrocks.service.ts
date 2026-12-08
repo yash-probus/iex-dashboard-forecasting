@@ -119,17 +119,54 @@ export class StarrocksService {
   }
 
   /**
-   * Fetch 15-minute consumer actual apparent load data from StarRocks (prolt_load_data)
-   * strictly keyed by `${meter_number}_${YYYY-MM-DD}_${HH:mm}` and `${meter_number}_${YYYY-MM-DD}_${slot}`.
-   * Uses raw block_apparent_energy (no * 0.4 multiplier, no active_energy fallback).
-   * Returns empty map if StarRocks is unreachable or block_apparent_energy is NULL.
+   * Fetch all distinct dates (YYYY-MM-DD) that have non-null block_apparent_energy in StarRocks.
    */
-  public static async getConsumerActualDemandByMeterMap(dates: string[], meterNo?: string): Promise<Map<string, number>> {
+  public static async getConsumerAvailableDates(): Promise<string[]> {
+    if (!this.isAvailable && Date.now() - this.lastCheckTime < this.CIRCUIT_BREAKER_INTERVAL_MS) {
+      return [];
+    }
+
+    try {
+      const pool = this.getPool();
+      const [rows]: any = await pool.query(`
+        SELECT DISTINCT DATE_FORMAT(datetime_slot, '%Y-%m-%d') as date_str
+        FROM prolt_load_data
+        WHERE block_apparent_energy IS NOT NULL
+        ORDER BY date_str DESC
+      `);
+      this.isAvailable = true;
+      this.lastCheckTime = Date.now();
+      if (Array.isArray(rows)) {
+        return rows.map((r: any) => String(r.date_str)).filter(Boolean);
+      }
+      return [];
+    } catch (err: any) {
+      this.isAvailable = false;
+      this.lastCheckTime = Date.now();
+      console.warn('[StarrocksService] StarRocks getConsumerAvailableDates failed:', err.message);
+      return [];
+    }
+  }
+
+  /**
+   * Fetch 15-minute consumer actual apparent load data from StarRocks (prolt_load_data).
+   * Returns both the keyed map (`${meter}_${date}_${HH:mm}` / `${meter}_${date}_${slot}`) and structured rows
+   * so dates/meters present in StarRocks without PostgreSQL forecasts can still render actuals.
+   * Uses raw block_apparent_energy (no * 0.4 multiplier, no active_energy fallback).
+   */
+  public static async getConsumerActualDemandData(
+    dates: string[],
+    meterNo?: string
+  ): Promise<{
+    map: Map<string, number>;
+    rows: Array<{ meterNo: string; dateStr: string; timeStr: string; slotNum: number; value: number }>;
+  }> {
     const actualMap = new Map<string, number>();
-    if (!dates || dates.length === 0) return actualMap;
+    const structuredRows: Array<{ meterNo: string; dateStr: string; timeStr: string; slotNum: number; value: number }> = [];
+    if (!dates || dates.length === 0) return { map: actualMap, rows: structuredRows };
 
     if (!this.isAvailable && Date.now() - this.lastCheckTime < this.CIRCUIT_BREAKER_INTERVAL_MS) {
-      return actualMap;
+      return { map: actualMap, rows: structuredRows };
     }
 
     try {
@@ -161,8 +198,8 @@ export class StarrocksService {
         this.lastCheckTime = Date.now();
         rows.forEach((r: any) => {
           const meter = String(r.meter_number).trim();
-          const dateStr = r.date_str;
-          const timeStr = r.time_str;
+          const dateStr = String(r.date_str);
+          const timeStr = String(r.time_str);
           const rawVal = r.total_apparent_energy;
           if (rawVal === null || rawVal === undefined) return;
           const val = Number(rawVal);
@@ -172,8 +209,9 @@ export class StarrocksService {
 
           const parts = timeStr.split(':').map(Number);
           if (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
-            const intervalNum = Math.floor((parts[0] * 60 + parts[1]) / 15) + 1;
-            actualMap.set(`${meter}_${dateStr}_${intervalNum}`, val);
+            const slotNum = Math.floor((parts[0] * 60 + parts[1]) / 15) + 1;
+            actualMap.set(`${meter}_${dateStr}_${slotNum}`, val);
+            structuredRows.push({ meterNo: meter, dateStr, timeStr, slotNum, value: val });
           }
         });
       }
@@ -183,6 +221,11 @@ export class StarrocksService {
       console.warn('[StarrocksService] StarRocks unreachable (temporarily cooling down for 60s):', err.message);
     }
 
-    return actualMap;
+    return { map: actualMap, rows: structuredRows };
+  }
+
+  public static async getConsumerActualDemandByMeterMap(dates: string[], meterNo?: string): Promise<Map<string, number>> {
+    const { map } = await this.getConsumerActualDemandData(dates, meterNo);
+    return map;
   }
 }

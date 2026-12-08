@@ -45,7 +45,7 @@ interface IntervalRow {
   hour: string;
   timeBlock: string;
   intervalNumber?: number;
-  demand?: number;
+  demand?: number | null;
   actualDemand?: number | null;
   meterNo?: string | number;
   meterName?: string;
@@ -310,41 +310,54 @@ export default function DemandForecastPage() {
     const isCombinedConsumer = isConsumer && meterFilter === 'all' && availableMeters.length > 0;
     const metricRows = isCombinedConsumer
       ? (() => {
-          const slotMap = new Map<string, { forecastMatched: number; forecastAll: number; actual: number | null }>();
+          const slotMap = new Map<string, { forecastMatched: number; hasMatchedForecast: boolean; forecastAll: number; hasAnyForecast: boolean; actual: number | null }>();
           processedData.forEach((r) => {
             const key = `${r.date}_${r.timeBlock || r.intervalNumber || 1}`;
-            const f = Number(r.demand ?? r.generation ?? 0);
+            const rawF = r.demand ?? r.generation;
+            const f = rawF !== null && rawF !== undefined && !isNaN(Number(rawF)) ? Number(rawF) : null;
             const act = r.actualDemand ?? r.actualGeneration;
             const a = act !== null && act !== undefined && !isNaN(Number(act)) ? Number(act) : null;
             if (!slotMap.has(key)) {
               slotMap.set(key, {
-                forecastMatched: a !== null ? f : 0,
-                forecastAll: f,
+                forecastMatched: a !== null && f !== null ? f : 0,
+                hasMatchedForecast: a !== null && f !== null,
+                forecastAll: f !== null ? f : 0,
+                hasAnyForecast: f !== null,
                 actual: a,
               });
             } else {
               const item = slotMap.get(key)!;
-              item.forecastAll += f;
+              if (f !== null) {
+                item.forecastAll += f;
+                item.hasAnyForecast = true;
+              }
               if (a !== null) {
-                item.forecastMatched += f;
+                if (f !== null) {
+                  item.forecastMatched += f;
+                  item.hasMatchedForecast = true;
+                }
                 item.actual = (item.actual ?? 0) + a;
               }
             }
           });
           return Array.from(slotMap.values()).map((s) => ({
-            demand: s.actual !== null ? s.forecastMatched : s.forecastAll,
+            demand: s.actual !== null
+              ? (s.hasMatchedForecast ? s.forecastMatched : null)
+              : (s.hasAnyForecast ? s.forecastAll : null),
             actualDemand: s.actual,
           }));
         })()
       : processedData.map((r) => {
+          const rawF = r.demand ?? r.generation;
           const act = r.actualDemand ?? r.actualGeneration;
           return {
-            demand: Number(r.demand ?? r.generation ?? 0),
+            demand: rawF !== null && rawF !== undefined && !isNaN(Number(rawF)) ? Number(rawF) : null,
             actualDemand: act !== null && act !== undefined && !isNaN(Number(act)) ? Number(act) : null,
           };
         });
 
     let sum = 0;
+    let countForecast = 0;
     let min = Infinity;
     let max = -Infinity;
     let actualSum = 0;
@@ -353,11 +366,14 @@ export default function DemandForecastPage() {
 
     metricRows.forEach((r) => {
       const d = r.demand;
-      sum += d;
-      if (d < min) min = d;
-      if (d > max) max = d;
+      if (d !== null) {
+        sum += d;
+        countForecast++;
+        if (d < min) min = d;
+        if (d > max) max = d;
+      }
 
-      if (r.actualDemand !== null) {
+      if (r.actualDemand !== null && d !== null) {
         const a = r.actualDemand;
         actualSum += a;
         countActual++;
@@ -365,7 +381,7 @@ export default function DemandForecastPage() {
       }
     });
 
-    const avg = metricRows.length > 0 ? sum / metricRows.length : 0;
+    const avg = countForecast > 0 ? sum / countForecast : 0;
     const mae = countActual > 0 ? (absDiffSum / countActual).toFixed(2) : 'N/A';
     const wmape = actualSum > 0 ? `${((absDiffSum / actualSum) * 100).toFixed(2)}%` : 'N/A';
 
@@ -381,34 +397,48 @@ export default function DemandForecastPage() {
 
   // Chart data formatting (Combined view sums forecast only across meters that have actuals when actual exists)
   const chartData = useMemo(() => {
-    const map = new Map<string, { timeBlock: string; forecastMatched: number; forecastAll: number; actual: number | null }>();
+    const map = new Map<string, { timeBlock: string; forecastMatched: number; hasMatchedForecast: boolean; forecastAll: number; hasAnyForecast: boolean; actual: number | null }>();
     processedData.forEach((r) => {
       const tb = r.timeBlock || `Slot ${r.intervalNumber || 1}`;
-      const f = Number(r.demand ?? r.generation ?? 0);
+      const rawF = r.demand ?? r.generation;
+      const f = rawF !== null && rawF !== undefined && !isNaN(Number(rawF)) ? Number(rawF) : null;
       const a = r.actualDemand !== null && r.actualDemand !== undefined ? Number(r.actualDemand) : null;
 
       if (!map.has(tb)) {
         map.set(tb, {
           timeBlock: tb,
-          forecastMatched: a !== null ? f : 0,
-          forecastAll: f,
+          forecastMatched: a !== null && f !== null ? f : 0,
+          hasMatchedForecast: a !== null && f !== null,
+          forecastAll: f !== null ? f : 0,
+          hasAnyForecast: f !== null,
           actual: a,
         });
       } else {
         const item = map.get(tb)!;
-        item.forecastAll += f;
+        if (f !== null) {
+          item.forecastAll += f;
+          item.hasAnyForecast = true;
+        }
         if (a !== null) {
-          item.forecastMatched += f;
+          if (f !== null) {
+            item.forecastMatched += f;
+            item.hasMatchedForecast = true;
+          }
           item.actual = (item.actual ?? 0) + a;
         }
       }
     });
 
-    return Array.from(map.values()).map((item) => ({
-      timeBlock: item.timeBlock,
-      forecast: Number((item.actual !== null ? item.forecastMatched : item.forecastAll).toFixed(2)),
-      actual: item.actual !== null ? Number(item.actual.toFixed(2)) : null,
-    }));
+    return Array.from(map.values()).map((item) => {
+      const fVal = item.actual !== null
+        ? (item.hasMatchedForecast ? item.forecastMatched : null)
+        : (item.hasAnyForecast ? item.forecastAll : null);
+      return {
+        timeBlock: item.timeBlock,
+        forecast: fVal !== null ? Number(fVal.toFixed(2)) : null,
+        actual: item.actual !== null ? Number(item.actual.toFixed(2)) : null,
+      };
+    });
   }, [processedData]);
 
   // Table filtering and pagination
@@ -940,9 +970,10 @@ export default function DemandForecastPage() {
                 </tr>
               ) : (
                 paginatedRows.map((row, idx) => {
-                  const fVal = Number(row.demand ?? row.generation ?? 0);
+                  const rawF = row.demand ?? row.generation;
+                  const fVal = rawF !== null && rawF !== undefined && !isNaN(Number(rawF)) ? Number(rawF) : null;
                   const aVal = row.actualDemand !== null && row.actualDemand !== undefined ? Number(row.actualDemand) : null;
-                  const delta = aVal !== null ? (fVal - aVal).toFixed(2) : null;
+                  const delta = fVal !== null && aVal !== null ? (fVal - aVal).toFixed(2) : null;
 
                   return (
                     <tr key={idx} className="transition hover:bg-muted/30">
@@ -962,7 +993,7 @@ export default function DemandForecastPage() {
                       <td className="px-4 py-2.5 font-mono text-muted-foreground">{row.hour}</td>
                       <td className="px-4 py-2.5 font-mono font-medium text-foreground">{row.timeBlock}</td>
                       <td className="px-4 py-2.5 text-right font-mono font-semibold text-teal-600 dark:text-teal-400">
-                        {fVal.toFixed(2)} {unitLabel}
+                        {fVal !== null ? `${fVal.toFixed(2)} ${unitLabel}` : '—'}
                       </td>
                       <td className="px-4 py-2.5 text-right font-mono text-muted-foreground">
                         {aVal !== null ? `${aVal.toFixed(2)} ${unitLabel}` : '—'}
